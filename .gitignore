@@ -1,12 +1,8 @@
 .env
 .env.*
-supabase/.env
-supabase/.env.*
 node_modules/
 dist/
 .vercel/
-.turbo/
-.next/
-out/
+.claude/
 coverage/
 .DS_Store

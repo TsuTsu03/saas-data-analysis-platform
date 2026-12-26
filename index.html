@@ -2,12 +2,21 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>saas-project-challenge</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Evidence Workbench: CSV analysis where every figure shows its query</title>
+    <meta name="description" content="Open a CSV in your browser, see what is wrong with it and what changed in it, and check every number against the query that produced it. Files are never uploaded." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#171b1c" media="(prefers-color-scheme: dark)" />
+    <meta property="og:title" content="Evidence Workbench" />
+    <meta property="og:description" content="CSV analysis in the browser, where every figure shows the query that produced it." />
+    <meta property="og:type" content="website" />
+    <link rel="canonical" href="https://data-analysis-nine.vercel.app/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   </head>
   <body>
     <div id="root"></div>
+    <noscript>Evidence Workbench reads CSV files inside your browser, so it needs JavaScript.</noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

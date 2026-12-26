@@ -1,340 +1,335 @@
-// src/App.tsx
-import { useEffect, useState, useCallback } from "react";
-import { DataList } from "./components/DataList";
-import { SystemHealth } from "./components/SystemHealth";
-import type { DBRecord, AnalyzedRecord } from "./data/types";
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { ColumnTable } from "./components/ColumnTable";
+import { Icon } from "./components/Icon";
+import { QueryBuilder } from "./components/QueryBuilder";
+import { ResultView } from "./components/ResultView";
+import { StatementList, type Trace } from "./components/StatementList";
+import { measureName, parseQuery, type Query } from "./engine/query";
+import { isFigure, query as makeQuery, type Statement } from "./engine/statements";
+import { LIMITS } from "./engine/table";
+import { formatBytes, formatCount, formatFigure, formatMs } from "./format";
+import { useWorkbench } from "./useWorkbench";
+import type { Answer, Dataset, Verdict } from "./worker";
 
-/* ---- Env (Vite) ---- */
-const SB_URL = import.meta.env.VITE_SUPABASE_URL as string;
-const SB_ANON = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+const TABS = ["Insights", "Quality", "Columns"] as const;
+const DELIMITERS: Record<string, string> = { ",": "comma", ";": "semicolon", "\t": "tab" };
 
-/** Optional: put this in .env for easy swapping between envs
- * VITE_ANALYZE_FUNC_URL=https://ronuqzvkaljzfwhpoqrk.functions.supabase.co/analyze-records
- */
-const ANALYZE_FUNC_URL =
-  (import.meta.env.VITE_ANALYZE_FUNC_URL as string) ??
-  "https://ronuqzvkaljzfwhpoqrk.functions.supabase.co/analyze-records";
-
-/* ---- Fetch + map DB -> UI shape ---- */
-async function fetchRecords(): Promise<AnalyzedRecord[]> {
-  const url = new URL(`${SB_URL}/rest/v1/records`);
-  url.searchParams.set(
-    "select",
-    "id,source,url,content,created_at,summary,keywords,sentiment,sentiment_score,analyzed_at"
-  );
-  // If your table uses `inserted_at`, keep this. Otherwise change to `created_at.desc`.
-  url.searchParams.set("order", "inserted_at.desc");
-  url.searchParams.set("limit", "200");
-
-  const r = await fetch(url.toString(), {
-    headers: { apikey: SB_ANON, Authorization: `Bearer ${SB_ANON}` }
-  });
-  if (!r.ok) throw new Error(await r.text());
-
-  const rows = (await r.json()) as DBRecord[];
-
-  return rows.map((row) => ({
-    id: row.id,
-    source: row.source,
-    url: row.url,
-    content: row.content,
-    created_at: row.created_at,
-    analysis: {
-      summary: row.summary ?? "",
-      keywords: row.keywords ?? [],
-      sentiment: (row.sentiment ?? "neutral") as
-        | "positive"
-        | "neutral"
-        | "negative",
-      // Convert -1..1 to 0..1 for the UI “confidence”
-      confidence:
-        typeof row.sentiment_score === "number"
-          ? Math.max(0, Math.min(1, (row.sentiment_score + 1) / 2))
-          : 0.5
-    }
-  }));
+/** The first thing worth looking at: rows by day, or else the first rows of the file. */
+function openingQuery({ columns, isSample }: Dataset): Query {
+  const shared = isSample && location.hash.startsWith("#q=") ? readHash() : null;
+  const date = columns.find((c) => c.type === "date");
+  return shared ?? makeQuery(date ? { groupBy: { column: date.name, bucket: "day" }, measures: [{ fn: "count" }] } : { limit: 100 });
 }
 
-/* Shape we *might* get back from your Edge Function */
-type AnalyzeResponse = Partial<{
-  analyzedCount: number;
-  count: number;
-  processed: number;
-  total: number;
-  message: string;
-  // include any other fields you return
-}>;
+function readHash(): Query | null {
+  try {
+    return parseQuery(decodeURIComponent(location.hash.slice(3)));
+  } catch {
+    return null; // a link with broken escapes
+  }
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<"data" | "health">("data");
-  const [records, setRecords] = useState<AnalyzedRecord[] | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState<string | null>(null);
+  const { dataset, loading, error, open, cancel, runQuery, verify, dismissError } = useWorkbench();
+  const [dragging, setDragging] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
 
-  // Analyze states
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analyzeMsg, setAnalyzeMsg] = useState<string | null>(null);
-  const [analyzedCount, setAnalyzedCount] = useState<number | null>(null);
-
-  const load = useCallback(async () => {
-    try {
-      setLoading(true);
-      setErr(null);
-      const data = await fetchRecords();
-      setRecords(data);
-    } catch (e) {
-      console.log(e);
-      setErr(String(e instanceof Error ? e.message : e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const triggerAnalyze = useCallback(async () => {
-    setAnalyzing(true);
-    setAnalyzeMsg(null);
-    setAnalyzedCount(null);
-
-    try {
-      const res = await fetch(ANALYZE_FUNC_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-          // Add auth header if your Edge Function is protected by RLS/JWT:
-          // Authorization: `Bearer ${SB_ANON}`,
-        }
-        // body: JSON.stringify({ /* if your function expects a payload */ }),
-      });
-
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status} – ${text || "Request failed"}`);
-      }
-
-      let json: AnalyzeResponse | undefined;
-      try {
-        json = (await res.json()) as AnalyzeResponse;
-      } catch {
-        // function might return no body, that's fine
-      }
-
-      const count =
-        json?.analyzedCount ??
-        json?.count ??
-        json?.processed ??
-        json?.total ??
-        0;
-
-      setAnalyzedCount(Number(count));
-      const msg = `Analyzed ${count} ${
-        Number(count) === 1 ? "record" : "records"
-      } successfully.`;
-      setAnalyzeMsg(`✅ ${msg}`);
-
-      // Optional: jump to health tab to see the latest counters
-      // setActiveTab("health");
-
-      // Refresh UI data
-      await load();
-    } catch (e: unknown) {
-      const msg =
-        e instanceof Error
-          ? e.message
-          : typeof e === "string"
-          ? e
-          : JSON.stringify(e);
-      const emsg = `Analyze failed: ${msg || "Unknown error"}`;
-      setAnalyzeMsg(`❌ ${emsg}`);
-    } finally {
-      setAnalyzing(false);
-    }
-  }, [load]);
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    const file = e.dataTransfer.files[0];
+    if (file) open(file);
+  };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950">
-      {/* Animated Background */}
-      <div className="fixed inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute top-1/4 -left-48 w-96 h-96 bg-blue-500/20 rounded-full blur-3xl animate-pulse" />
-        <div
-          className="absolute bottom-1/4 -right-48 w-96 h-96 bg-purple-500/20 rounded-full blur-3xl animate-pulse"
-          style={{ animationDelay: "1s" }}
-        />
-        <div
-          className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl animate-pulse"
-          style={{ animationDelay: "2s" }}
-        />
-      </div>
-
-      {/* Header */}
-      <header className="relative border-b border-white/10 backdrop-blur-xl bg-slate-900/50">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-          <div className="flex flex-wrap items-center gap-3 mb-3">
-            <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center shadow-lg shadow-blue-500/50">
-              <svg
-                className="w-7 h-7 text-white"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M13 10V3L4 14h7v7l9-11h-7z"
-                />
-              </svg>
-            </div>
-
-            <div className="flex-1 min-w-[220px]">
-              <h1 className="text-white">SaaS Data Analysis Platform</h1>
-              <p className="text-slate-400 mt-1">
-                Apify → Supabase → OpenAI Integration
-              </p>
-            </div>
-
-            {/* Analyze Records */}
-            <button
-              onClick={triggerAnalyze}
-              className="px-4 py-2 rounded-xl border border-white/10 text-white bg-indigo-600/90 hover:bg-indigo-600 transition disabled:opacity-60"
-              disabled={loading || analyzing}
-              title="Trigger analysis via Supabase Edge Function"
-            >
-              {analyzing ? (
-                <span className="inline-flex items-center gap-2">
-                  <svg
-                    className="w-4 h-4 animate-spin"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                  >
-                    <path
-                      d="M12 3a9 9 0 100 18 9 9 0 000-18z"
-                      strokeWidth="2"
-                      strokeOpacity="0.2"
-                    />
-                    <path d="M12 3a9 9 0 019 9" strokeWidth="2" />
-                  </svg>
-                  Analyzing…
-                </span>
-              ) : (
-                "Analyze Records"
-              )}
-            </button>
-
-            {/* Refresh */}
-            <button
-              onClick={load}
-              className="px-4 py-2 rounded-xl border border-white/10 text-slate-200 bg-slate-800/60 hover:bg-slate-700/60 transition disabled:opacity-60"
-              disabled={loading || analyzing}
-            >
-              {loading ? "Refreshing…" : "Refresh"}
-            </button>
+    <div
+      className="flex min-h-dvh flex-col lg:h-dvh"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (e.dataTransfer.types.includes("Files")) setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={onDrop}
+    >
+      <header className="border-b border-line bg-panel px-4 py-3">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <div className="mr-auto">
+            <h1 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
+              <img src="/favicon.svg" alt="" className="size-6" />
+              Evidence Workbench
+            </h1>
+            <p className="text-muted">Every figure shows the query that produced it.</p>
           </div>
-
-          {/* Inline notifications */}
-          {(err || analyzeMsg) && (
-            <div
-              className={`mt-3 text-sm rounded-lg px-3 py-2 border ${
-                err
-                  ? "text-rose-300 bg-rose-900/30 border-rose-600/30"
-                  : "text-emerald-300 bg-emerald-900/30 border-emerald-600/30"
-              }`}
-            >
-              {err || analyzeMsg}
-              {analyzedCount !== null && !err && (
-                <span className="ml-2 text-emerald-200/80">
-                  • Total analyzed: {analyzedCount}
-                </span>
-              )}
-            </div>
-          )}
+          <p className="text-muted">Your file stays in this browser tab. Nothing is uploaded.</p>
+          <div className="flex gap-2">
+            {dataset && !dataset.isSample && <button type="button" className="btn" onClick={() => open(null)}>Open the sample</button>}
+            <button type="button" className="btn btn-primary" onClick={() => picker.current?.click()}>Open a CSV</button>
+            <input
+              ref={picker}
+              type="file"
+              accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+              className="hidden"
+              aria-label="CSV file"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = ""; // so the same file can be opened again
+                if (file) open(file);
+              }}
+            />
+          </div>
         </div>
       </header>
 
-      {/* Navigation Tabs */}
-      <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-8">
-        <nav className="flex space-x-2 bg-slate-800/50 backdrop-blur-xl rounded-2xl p-1.5 border border-white/10 w-fit shadow-2xl">
-          <button
-            onClick={() => setActiveTab("data")}
-            className={`px-8 py-3 rounded-xl transition-all duration-300 relative ${
-              activeTab === "data"
-                ? "bg-gradient-to-r from-blue-500 to-purple-600 text-white shadow-lg shadow-blue-500/50"
-                : "text-slate-400 hover:text-white hover:bg-slate-700/50"
-            }`}
-          >
-            <span className="relative z-10 flex items-center gap-2">
-              <svg
-                className="w-4 h-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
-                />
-              </svg>
-              Analyzed Data
-            </span>
-          </button>
-          <button
-            onClick={() => setActiveTab("health")}
-            className={`px-8 py-3 rounded-xl transition-all duration-300 relative ${
-              activeTab === "health"
-                ? "bg-gradient-to-r from-blue-500 to-purple-600 text-white shadow-lg shadow-blue-500/50"
-                : "text-slate-400 hover:text-white hover:bg-slate-700/50"
-            }`}
-          >
-            <span className="relative z-10 flex items-center gap-2">
-              <svg
-                className="w-4 h-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
-                />
-              </svg>
-              System Health
-            </span>
-          </button>
-        </nav>
+      {loading && (
+        <div role="status" className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-accent-soft px-4 py-2">
+          <span>
+            Opening {loading.name}. {loading.step}
+            {loading.rows > 0 && `, ${formatCount(loading.rows)} rows`}
+          </span>
+          {loading.share !== null && <progress aria-label="Share of the file read" value={loading.share} max={1} />}
+          <button type="button" className="btn ml-auto" onClick={cancel}>Cancel</button>
+        </div>
+      )}
+      {error && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 border-b border-line bg-panel px-4 py-2 text-alarm">
+          <span className="max-w-[90ch] font-medium">{error}</span>
+          <button type="button" className="btn ml-auto text-ink" onClick={dismissError}>Dismiss</button>
+        </div>
+      )}
+      {dragging && <p className="border-b border-accent bg-accent-soft px-4 py-3 font-medium">Drop the file anywhere to open it.</p>}
+
+      {dataset ? (
+        <Workbench key={`${dataset.name}${dataset.readMs}`} dataset={dataset} runQuery={runQuery} verify={verify} />
+      ) : (
+        <main className="grid grow place-items-center p-8">
+          {!loading && (
+            <div className="max-w-[60ch]">
+              <h2 className="text-base font-semibold">No dataset is open</h2>
+              <p className="mt-1 text-muted">Open or drop a CSV file, or look around with a made-up year of shop orders.</p>
+              <button type="button" className="btn mt-4" onClick={() => open(null)}>Open the sample</button>
+            </div>
+          )}
+        </main>
+      )}
+
+      <footer className="flex flex-wrap gap-x-6 gap-y-1 border-t border-line bg-panel px-4 py-2 text-xs text-muted">
+        <span>
+          Reads files up to {formatBytes(LIMITS.bytes)}, {formatCount(LIMITS.rows)} rows and {LIMITS.columns} columns.
+        </span>
+        <span>Dates and periods are in UTC.</span>
+        <a className="underline underline-offset-2 hover:text-ink" href="https://github.com/TsuTsu03/saas-data-analysis-platform">Source code</a>
+      </footer>
+    </div>
+  );
+}
+
+type WorkbenchProps = { dataset: Dataset } & Pick<ReturnType<typeof useWorkbench>, "runQuery" | "verify">;
+
+function Workbench({ dataset, runQuery, verify }: WorkbenchProps) {
+  const [tab, setTab] = useState<(typeof TABS)[number]>("Insights");
+  const [query, setQuery] = useState(() => openingQuery(dataset));
+  const [trace, setTrace] = useState<Trace | null>(null);
+  const [answer, setAnswer] = useState<{ query: Query; value: Answer } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [statements, setStatements] = useState(dataset.statements);
+  const [verdict, setVerdict] = useState<Verdict | null>(null);
+  const queryHeading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    let current = true;
+    runQuery(query).then(
+      (value) => {
+        if (!current) return;
+        setAnswer({ query, value });
+        setProblem(null);
+      },
+      (e: Error) => current && setProblem(e.message),
+    );
+    // Only sample queries go in the address: one about your own file could hold values from it.
+    if (dataset.isSample) history.replaceState(null, "", `#q=${encodeURIComponent(JSON.stringify(query))}`);
+    else if (location.hash) history.replaceState(null, "", location.pathname);
+    return () => {
+      current = false;
+    };
+  }, [query, runQuery, dataset.isSample]);
+
+  useEffect(() => {
+    let current = true;
+    verify(statements).then((v) => current && setVerdict(v));
+    return () => {
+      current = false;
+    };
+  }, [statements, verify]);
+
+  useEffect(() => {
+    const onHash = () => {
+      const shared = dataset.isSample ? readHash() : null;
+      if (shared) setQuery(shared);
+    };
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, [dataset.isSample]);
+
+  const edit = (next: Query) => {
+    setQuery(next);
+    setTrace(null);
+  };
+  const show = (next: Query, from: Trace | null = null) => {
+    setQuery(next);
+    setTrace(from);
+    // Below the desktop width the query sits under the list, so take the reader to it.
+    if (!matchMedia("(min-width: 64rem)").matches) {
+      queryHeading.current?.focus({ preventScroll: true });
+      queryHeading.current?.scrollIntoView();
+    }
+  };
+
+  const altered = statements !== dataset.statements;
+  const alterOne = () => {
+    const copy: Statement[] = structuredClone(dataset.statements);
+    const figure = copy.find((s) => s.kind === (tab === "Quality" ? "quality" : "insight"))?.parts.find(isFigure) ?? copy[0]?.parts.find(isFigure);
+    if (figure?.value) figure.value *= 1.1;
+    setStatements(copy);
+  };
+
+  const insights = statements.filter((s) => s.kind === "insight");
+  const quality = statements.filter((s) => s.kind === "quality");
+  const counts = { Insights: insights.length, Quality: quality.length, Columns: dataset.columns.length };
+  const seconds = dataset.readMs / 1000;
+
+  const onTabKey = (e: KeyboardEvent) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    const next = TABS[(TABS.indexOf(tab) + step + TABS.length) % TABS.length];
+    setTab(next);
+    document.getElementById(`tab-${next}`)?.focus();
+  };
+
+  return (
+    <main className="flex min-h-0 grow flex-col">
+      <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-line bg-panel px-4 py-2">
+        <h2 className="font-semibold wrap-anywhere">
+          {dataset.name}
+          {dataset.isSample && <span className="font-normal text-muted"> Synthetic data: a made-up shop with planted problems</span>}
+        </h2>
+        <p>
+          {formatCount(dataset.rows)} rows, {dataset.columns.filter((c) => !c.derived).length} columns, {formatBytes(dataset.bytes)}, split by {DELIMITERS[dataset.delimiter]}
+        </p>
+        <p className="text-muted">
+          On this device: read in {formatMs(dataset.readMs)} ({formatCount(Math.round(dataset.rows / seconds))} rows per second), checked in {formatMs(dataset.checkMs)}
+        </p>
       </div>
 
-      {/* Main Content */}
-      <main className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {loading && !records ? (
-          <div className="text-slate-300">Loading records…</div>
-        ) : records && records.length > 0 ? (
-          activeTab === "data" ? (
-            <DataList records={records} />
-          ) : (
-            <SystemHealth records={records} />
-          )
-        ) : (
-          <div className="text-slate-400">No records found.</div>
-        )}
-      </main>
+      <div className="grid min-h-0 grow grid-cols-[minmax(0,1fr)] lg:grid-cols-[minmax(0,27rem)_minmax(0,1fr)] xl:grid-cols-[minmax(0,31rem)_minmax(0,1fr)]">
+        <section aria-label="Findings" className="flex min-h-0 flex-col border-line bg-panel lg:border-r">
+          <div role="tablist" aria-label="Findings" className="flex border-b border-line px-2" onKeyDown={onTabKey}>
+            {TABS.map((name) => (
+              <button
+                key={name}
+                id={`tab-${name}`}
+                type="button"
+                role="tab"
+                aria-selected={tab === name}
+                aria-controls="findings"
+                tabIndex={tab === name ? 0 : -1}
+                className={`-mb-px min-h-11 border-b-2 px-2 font-medium sm:px-3 ${tab === name ? "border-accent text-ink" : "border-transparent text-muted hover:text-ink"}`}
+                onClick={() => setTab(name)}
+              >
+                {name} <span className="font-normal text-muted">{counts[name]}</span>
+              </button>
+            ))}
+          </div>
+          <div id="findings" role="tabpanel" aria-labelledby={`tab-${tab}`} className="min-h-0 grow lg:overflow-y-auto">
+            {tab === "Columns" ? (
+              <ColumnTable columns={dataset.columns} rows={dataset.rows} onQuery={(q) => show(q)} />
+            ) : (
+              <>
+                {statements.length > 0 && <VerdictBar verdict={verdict} altered={altered} onAlter={alterOne} onRestore={() => setStatements(dataset.statements)} />}
+                {tab === "Quality" && dataset.notes.length > 0 && (
+                  <div className="border-b border-line px-4 py-4">
+                    <h3 className="font-semibold">About the file itself</h3>
+                    <ul className="mt-1 list-disc space-y-1 pl-4 leading-5">
+                      {dataset.notes.map((note) => <li key={note}>{note}</li>)}
+                    </ul>
+                  </div>
+                )}
+                <StatementList statements={tab === "Insights" ? insights : quality} mismatches={verdict?.mismatches ?? []} onTrace={(t) => show(t.figure.query, t)} onQuery={(q) => show(q)} />
+                {counts[tab] === 0 && (
+                  <p className="max-w-[60ch] px-4 py-6 text-muted">
+                    {tab === "Insights"
+                      ? "None of the rules found anything to report. They need a date column, a column worth adding up, or a category column. You can still query the data."
+                      : "No missing values, repeated rows, mixed types, one-value columns or outliers were found."}
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        </section>
 
-      {/* Footer */}
-      <footer className="relative mt-16 py-8 border-t border-white/10 backdrop-blur-xl bg-slate-900/50">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center text-slate-400">
-          <p>Full-Stack Technical Challenge Demo</p>
-          <p className="mt-1 text-slate-500">
-            Stack: Apify • Supabase • OpenAI • React • TypeScript
-          </p>
-        </div>
-      </footer>
+        <section aria-labelledby="query-heading" className="min-h-0 min-w-0 border-t border-line bg-panel lg:overflow-y-auto lg:border-t-0">
+          <div className="px-4 py-4">
+            <h2 id="query-heading" ref={queryHeading} tabIndex={-1} className="scroll-mt-4 text-base font-semibold">Query</h2>
+            {trace && (
+              <p key={`${trace.title}${trace.figure.value}${JSON.stringify(query)}`} role="status" className="trace mt-2 rounded bg-accent-soft px-3 py-2 leading-5">
+                {trace.figure.over ? (
+                  <>
+                    “{trace.title}” shows <strong>{formatFigure(trace.figure)}</strong>: {query === trace.figure.over ? "this query is the number it was divided by." : "this query, divided by a second one."}{" "}
+                    <button type="button" className="link" onClick={() => setQuery(query === trace.figure.over ? trace.figure.query : trace.figure.over!)}>
+                      Show the {query === trace.figure.over ? "first" : "second"} query
+                    </button>
+                  </>
+                ) : trace.actual !== undefined ? (
+                  <>
+                    “{trace.title}” shows <strong>{formatFigure(trace.figure)}</strong>, but this query gives <strong>{formatFigure({ ...trace.figure, value: trace.actual })}</strong>.
+                  </>
+                ) : (
+                  <>
+                    This query produced the <strong>{formatFigure(trace.figure)}</strong> in “{trace.title}”.
+                  </>
+                )}
+              </p>
+            )}
+            <div className="mt-3">
+              <QueryBuilder query={query} columns={dataset.columns} onChange={edit} />
+            </div>
+            {problem && (
+              <p role="alert" className="mt-3 font-medium text-alarm">
+                {problem} The result below is from the last query that ran.
+              </p>
+            )}
+          </div>
+          {answer && (
+            <ResultView
+              key={JSON.stringify([answer.query.filters, answer.query.groupBy, answer.query.measures.map(measureName)])}
+              query={answer.query}
+              answer={answer.value}
+              fileName={dataset.name}
+              onChange={edit}
+            />
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}
+
+type VerdictBarProps = { verdict: Verdict | null; altered: boolean; onAlter: () => void; onRestore: () => void };
+
+function VerdictBar({ verdict, altered, onAlter, onRestore }: VerdictBarProps) {
+  const wrong = verdict?.mismatches.length ?? 0;
+  return (
+    <div className="border-b border-line bg-sunken px-4 py-3">
+      <p role="status" className={`flex gap-1.5 font-medium ${wrong ? "text-alarm" : ""}`}>
+        {verdict && <span className={`mt-0.5 ${wrong ? "" : "text-accent"}`}><Icon name={wrong ? "cross" : "check"} /></span>}
+        {!verdict && "Running every query again to check the figures"}
+        {verdict && wrong === 0 && `${verdict.checked} figures on these pages were recomputed from their queries. All match.`}
+        {verdict && wrong > 0 && `${wrong} of ${verdict.checked} figures ${wrong === 1 ? "does" : "do"} not match ${wrong === 1 ? "its" : "their"} query.`}
+      </p>
+      <button type="button" className="link mt-0.5" onClick={altered ? onRestore : onAlter}>
+        {altered ? "Put the right figure back" : "Change one figure to test this check"}
+      </button>
     </div>
   );
 }
